@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"encoding/binary"
 	"mime/multipart"
 	"os"
 	"path/filepath"
@@ -53,5 +54,52 @@ func TestSaveTempUploadUsesUniqueServerSideNames(t *testing.T) {
 		if string(got) != contents[i] {
 			t.Errorf("saved content = %q, want %q", got, contents[i])
 		}
+	}
+}
+
+func TestValidateMovieFileChecksExtensionAndContainerHeader(t *testing.T) {
+	mp4 := []byte{0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0}
+	mov := []byte{0, 0, 0, 16, 'f', 't', 'y', 'p', 'q', 't', ' ', ' ', 0, 0, 0, 0}
+	avi := make([]byte, 24)
+	copy(avi[0:4], "RIFF")
+	binary.LittleEndian.PutUint32(avi[4:8], 16)
+	copy(avi[8:12], "AVI ")
+	copy(avi[12:16], "LIST")
+	binary.LittleEndian.PutUint32(avi[16:20], 4)
+	copy(avi[20:24], "hdrl")
+	mkv := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x8b, 0x42, 0x82, 0x88, 'm', 'a', 't', 'r', 'o', 's', 'k', 'a'}
+	webm := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm'}
+
+	tests := []struct {
+		name      string
+		extension string
+		content   []byte
+		valid     bool
+	}{
+		{name: "mp4", extension: "mp4", content: mp4, valid: true},
+		{name: "mov", extension: "mov", content: mov, valid: true},
+		{name: "avi", extension: "avi", content: avi, valid: true},
+		{name: "mkv", extension: "mkv", content: mkv, valid: true},
+		{name: "webm", extension: "webm", content: webm, valid: true},
+		{name: "wrong container", extension: "mp4", content: []byte("not a video")},
+		{name: "truncated mp4 box", extension: "mp4", content: []byte{0, 0, 0, 32, 'f', 't', 'y', 'p'}},
+		{name: "wrong EBML document type", extension: "mkv", content: webm},
+		{name: "unsupported extension", extension: "exe", content: mp4},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "movie."+test.extension)
+			if err := os.WriteFile(path, test.content, 0o600); err != nil {
+				t.Fatalf("write test movie: %v", err)
+			}
+			err := ValidateMovieFile(path)
+			if test.valid && err != nil {
+				t.Fatalf("expected valid movie, got error: %v", err)
+			}
+			if !test.valid && err == nil {
+				t.Fatal("expected invalid movie to be rejected")
+			}
+		})
 	}
 }
