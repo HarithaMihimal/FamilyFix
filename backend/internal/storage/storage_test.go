@@ -58,17 +58,30 @@ func TestSaveTempUploadUsesUniqueServerSideNames(t *testing.T) {
 }
 
 func TestValidateMovieFileChecksExtensionAndContainerHeader(t *testing.T) {
-	mp4 := []byte{0, 0, 0, 16, 'f', 't', 'y', 'p', 'i', 's', 'o', 'm', 0, 0, 0, 0}
-	mov := []byte{0, 0, 0, 16, 'f', 't', 'y', 'p', 'q', 't', ' ', ' ', 0, 0, 0, 0}
-	avi := make([]byte, 24)
+	makeBox := func(kind string, payload []byte) []byte {
+		box := make([]byte, 8+len(payload))
+		binary.BigEndian.PutUint32(box[:4], uint32(len(box)))
+		copy(box[4:8], kind)
+		copy(box[8:], payload)
+		return box
+	}
+	mp4 := append(makeBox("ftyp", []byte("isom\x00\x00\x00\x00")), makeBox("moov", make([]byte, 8))...)
+	mp4 = append(mp4, makeBox("mdat", []byte{0})...)
+	mov := append(makeBox("ftyp", []byte("qt  \x00\x00\x00\x00")), makeBox("moov", make([]byte, 8))...)
+	mov = append(mov, makeBox("mdat", []byte{0})...)
+	avi := make([]byte, 88)
 	copy(avi[0:4], "RIFF")
-	binary.LittleEndian.PutUint32(avi[4:8], 16)
+	binary.LittleEndian.PutUint32(avi[4:8], 80)
 	copy(avi[8:12], "AVI ")
 	copy(avi[12:16], "LIST")
-	binary.LittleEndian.PutUint32(avi[16:20], 4)
+	binary.LittleEndian.PutUint32(avi[16:20], 68)
 	copy(avi[20:24], "hdrl")
-	mkv := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x8b, 0x42, 0x82, 0x88, 'm', 'a', 't', 'r', 'o', 's', 'k', 'a'}
-	webm := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm'}
+	copy(avi[24:28], "avih")
+	binary.LittleEndian.PutUint32(avi[28:32], 56)
+	mkvHeader := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x8b, 0x42, 0x82, 0x88, 'm', 'a', 't', 'r', 'o', 's', 'k', 'a'}
+	webmHeader := []byte{0x1a, 0x45, 0xdf, 0xa3, 0x87, 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm'}
+	mkv := append(mkvHeader, []byte{0x18, 0x53, 0x80, 0x67, 0xff, 0x1f, 0x43, 0xb6, 0x75, 0x81, 0x00}...)
+	webm := append(webmHeader, []byte{0x18, 0x53, 0x80, 0x67, 0xff, 0x1f, 0x43, 0xb6, 0x75, 0x81, 0x00}...)
 
 	tests := []struct {
 		name      string
@@ -83,6 +96,8 @@ func TestValidateMovieFileChecksExtensionAndContainerHeader(t *testing.T) {
 		{name: "webm", extension: "webm", content: webm, valid: true},
 		{name: "wrong container", extension: "mp4", content: []byte("not a video")},
 		{name: "truncated mp4 box", extension: "mp4", content: []byte{0, 0, 0, 32, 'f', 't', 'y', 'p'}},
+		{name: "header without media boxes", extension: "mp4", content: makeBox("ftyp", []byte("isom\x00\x00\x00\x00"))},
+		{name: "EBML header without segment", extension: "webm", content: webmHeader},
 		{name: "wrong EBML document type", extension: "mkv", content: webm},
 		{name: "unsupported extension", extension: "exe", content: mp4},
 	}

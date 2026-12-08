@@ -63,9 +63,9 @@ func ValidateMovieFile(filePath string) error {
 	case ".avi":
 		valid, err = hasAVIHeader(file, info.Size())
 	case ".mkv":
-		valid, err = hasEBMLHeader(file, "matroska")
+		valid, err = hasEBMLHeader(file, "matroska", info.Size())
 	case ".webm":
-		valid, err = hasEBMLHeader(file, "webm")
+		valid, err = hasEBMLHeader(file, "webm", info.Size())
 	}
 	if err != nil {
 		return err
@@ -77,9 +77,9 @@ func ValidateMovieFile(filePath string) error {
 }
 
 func hasISOBaseMediaHeader(file *os.File, fileSize int64) (bool, error) {
-	const maxHeaderScan = 1 << 20
 	var offset int64
-	for boxes := 0; boxes < 16 && offset < maxHeaderScan; boxes++ {
+	foundFileType, foundMovie, foundMedia := false, false, false
+	for boxes := 0; boxes < 4096 && offset < fileSize; boxes++ {
 		var header [16]byte
 		n, err := file.ReadAt(header[:8], offset)
 		if err != nil && err != io.EOF {
@@ -107,34 +107,52 @@ func hasISOBaseMediaHeader(file *os.File, fileSize int64) (bool, error) {
 		if boxSize < headerSize || boxSize > uint64(fileSize-offset) {
 			return false, nil
 		}
-		if string(header[4:8]) == "ftyp" {
-			return boxSize >= headerSize+8, nil
+		switch string(header[4:8]) {
+		case "ftyp":
+			if boxSize < headerSize+8 {
+				return false, nil
+			}
+			foundFileType = true
+		case "moov":
+			if boxSize < headerSize+8 {
+				return false, nil
+			}
+			foundMovie = true
+		case "mdat":
+			if boxSize <= headerSize {
+				return false, nil
+			}
+			foundMedia = true
 		}
 		offset += int64(boxSize)
 	}
-	return false, nil
+	return offset == fileSize && foundFileType && foundMovie && foundMedia, nil
 }
 
 func hasAVIHeader(file *os.File, fileSize int64) (bool, error) {
-	var header [24]byte
+	var header [88]byte
 	n, err := file.ReadAt(header[:], 0)
 	if err != nil && err != io.EOF {
 		return false, err
 	}
 	if n != len(header) || string(header[:4]) != "RIFF" || string(header[8:12]) != "AVI " ||
-		string(header[12:16]) != "LIST" || string(header[20:24]) != "hdrl" {
+		string(header[12:16]) != "LIST" || string(header[20:24]) != "hdrl" ||
+		string(header[24:28]) != "avih" {
 		return false, nil
 	}
 
 	riffSize := uint64(binary.LittleEndian.Uint32(header[4:8]))
 	listSize := uint64(binary.LittleEndian.Uint32(header[16:20]))
+	avihSize := uint64(binary.LittleEndian.Uint32(header[28:32]))
 	return riffSize >= 16 &&
 		riffSize+8 <= uint64(fileSize) &&
-		listSize >= 4 &&
-		uint64(20)+listSize <= riffSize+8, nil
+		listSize >= 68 &&
+		uint64(20)+listSize <= riffSize+8 &&
+		avihSize >= 56 &&
+		uint64(32)+avihSize <= uint64(20)+listSize, nil
 }
 
-func hasEBMLHeader(file *os.File, expectedDocType string) (bool, error) {
+func hasEBMLHeader(file *os.File, expectedDocType string, fileSize int64) (bool, error) {
 	const maxHeaderSize = 4096
 	data := make([]byte, maxHeaderSize)
 	n, err := file.ReadAt(data, 0)
@@ -146,7 +164,7 @@ func hasEBMLHeader(file *os.File, expectedDocType string) (bool, error) {
 		return false, nil
 	}
 
-	headerSize, sizeLength, ok := readEBMLVInt(data, 4, 8, true)
+	headerSize, sizeLength, ok := readEBMLVInt(data, 4, 8, true, true)
 	if !ok {
 		return false, nil
 	}
@@ -157,11 +175,11 @@ func hasEBMLHeader(file *os.File, expectedDocType string) (bool, error) {
 	headerEnd := headerStart + int(headerSize)
 	foundDocType := false
 	for offset := headerStart; offset < headerEnd; {
-		elementID, idLength, ok := readEBMLVInt(data[:headerEnd], offset, 4, false)
+		elementID, idLength, ok := readEBMLVInt(data[:headerEnd], offset, 4, false, true)
 		if !ok {
 			return false, nil
 		}
-		elementSize, sizeLength, ok := readEBMLVInt(data[:headerEnd], offset+idLength, 8, true)
+		elementSize, sizeLength, ok := readEBMLVInt(data[:headerEnd], offset+idLength, 8, true, true)
 		if !ok {
 			return false, nil
 		}
@@ -178,10 +196,50 @@ func hasEBMLHeader(file *os.File, expectedDocType string) (bool, error) {
 		}
 		offset = payloadEnd
 	}
-	return foundDocType, nil
+	if !foundDocType {
+		return false, nil
+	}
+
+	segmentID, idLength, ok := readEBMLVInt(data, headerEnd, 4, false, true)
+	if !ok || segmentID != 0x18538067 {
+		return false, nil
+	}
+	segmentSize, sizeLength, ok := readEBMLVInt(data, headerEnd+idLength, 8, true, false)
+	if !ok {
+		return false, nil
+	}
+	payloadStart := headerEnd + idLength + sizeLength
+	if payloadStart >= len(data) || int64(payloadStart) >= fileSize {
+		return false, nil
+	}
+	unknownSize := segmentSize == (uint64(1)<<(7*sizeLength))-1
+	if !unknownSize && (segmentSize == 0 || segmentSize > uint64(fileSize-int64(payloadStart))) {
+		return false, nil
+	}
+	_, childIDLength, ok := readEBMLVInt(data, payloadStart, 4, false, true)
+	if !ok {
+		return false, nil
+	}
+	childSize, childSizeLength, ok := readEBMLVInt(data, payloadStart+childIDLength, 8, true, false)
+	if !ok {
+		return false, nil
+	}
+	childPayloadStart := payloadStart + childIDLength + childSizeLength
+	if childPayloadStart >= len(data) || int64(childPayloadStart) >= fileSize {
+		return false, nil
+	}
+	childUnknownSize := childSize == (uint64(1)<<(7*childSizeLength))-1
+	if !childUnknownSize && (childSize == 0 || childSize > uint64(fileSize-int64(childPayloadStart))) {
+		return false, nil
+	}
+	if !unknownSize && !childUnknownSize &&
+		uint64(childIDLength+childSizeLength)+childSize > segmentSize {
+		return false, nil
+	}
+	return true, nil
 }
 
-func readEBMLVInt(data []byte, offset, maxLength int, stripMarker bool) (uint64, int, bool) {
+func readEBMLVInt(data []byte, offset, maxLength int, stripMarker, rejectUnknownSize bool) (uint64, int, bool) {
 	if offset >= len(data) || data[offset] == 0 {
 		return 0, 0, false
 	}
@@ -205,7 +263,7 @@ func readEBMLVInt(data []byte, offset, maxLength int, stripMarker bool) (uint64,
 	for i := 1; i < length; i++ {
 		value = value<<8 | uint64(data[offset+i])
 	}
-	if stripMarker && value == (uint64(1)<<(7*length))-1 {
+	if stripMarker && rejectUnknownSize && value == (uint64(1)<<(7*length))-1 {
 		return 0, 0, false
 	}
 	return value, length, true
