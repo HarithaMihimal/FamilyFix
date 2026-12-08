@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -16,16 +17,20 @@ func SaveTempUpload(file multipart.File, header *multipart.FileHeader, targetDir
 		return "", err
 	}
 	ext := strings.ToLower(filepath.Ext(header.Filename))
-	targetPath := filepath.Join(targetDir, fmt.Sprintf("upload-%s%s", strings.ReplaceAll(header.Filename, ext, ""), ext))
-	out, err := os.Create(targetPath)
+	out, err := os.CreateTemp(targetDir, "upload-*"+ext)
 	if err != nil {
 		return "", err
 	}
-	defer out.Close()
 	if _, err := io.Copy(out, file); err != nil {
-		return "", err
+		closeErr := out.Close()
+		removeErr := os.Remove(out.Name())
+		return "", errors.Join(err, closeErr, removeErr)
 	}
-	return targetPath, nil
+	if err := out.Close(); err != nil {
+		removeErr := os.Remove(out.Name())
+		return "", errors.Join(err, removeErr)
+	}
+	return out.Name(), nil
 }
 
 func ValidateMovieFile(filePath string) error {
