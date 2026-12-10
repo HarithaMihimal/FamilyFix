@@ -1,8 +1,10 @@
 package main
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"testing"
 	"time"
@@ -64,6 +66,68 @@ func TestDBSeedAdmin(t *testing.T) {
 	}
 	if user.Role != "admin" {
 		t.Fatalf("expected admin role, got %s", user.Role)
+	}
+}
+
+func TestLivenessHandler(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	livenessHandler(recorder, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, recorder.Code)
+	}
+	var response healthStatus
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode health response: %v", err)
+	}
+	if response.Status != "ok" || len(response.Checks) != 0 {
+		t.Fatalf("unexpected liveness response: %+v", response)
+	}
+}
+
+func TestReadinessHandlerChecksDatabaseAndStorage(t *testing.T) {
+	dir := t.TempDir()
+	store, err := initDBForTest(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	defer store.Close()
+
+	storageDir := filepath.Join(dir, "movies")
+	if err := os.Mkdir(storageDir, 0o755); err != nil {
+		t.Fatalf("create storage directory: %v", err)
+	}
+	handler := readinessHandler(store, storageDir)
+
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("expected status %d, got %d", http.StatusOK, recorder.Code)
+	}
+	var response healthStatus
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode readiness response: %v", err)
+	}
+	if response.Status != "ok" || response.Checks["database"] != "ok" || response.Checks["storage"] != "ok" {
+		t.Fatalf("unexpected readiness response: %+v", response)
+	}
+
+	if err := os.Remove(storageDir); err != nil {
+		t.Fatalf("remove storage directory: %v", err)
+	}
+	if err := os.WriteFile(storageDir, []byte("not a directory"), 0o600); err != nil {
+		t.Fatalf("replace storage directory with file: %v", err)
+	}
+	recorder = httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected status %d when storage is unavailable, got %d", http.StatusServiceUnavailable, recorder.Code)
+	}
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode unavailable readiness response: %v", err)
+	}
+	if response.Status != "unavailable" || response.Checks["database"] != "ok" || response.Checks["storage"] != "unavailable" {
+		t.Fatalf("unexpected unavailable readiness response: %+v", response)
 	}
 }
 

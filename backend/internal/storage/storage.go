@@ -34,6 +34,28 @@ func SaveTempUpload(file multipart.File, header *multipart.FileHeader, targetDir
 	return out.Name(), nil
 }
 
+func CheckWritableDir(dir string) error {
+	info, err := os.Stat(dir)
+	if err != nil {
+		return fmt.Errorf("inspect storage directory: %w", err)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("storage path is not a directory")
+	}
+
+	probe, err := os.CreateTemp(dir, ".health-check-*")
+	if err != nil {
+		return fmt.Errorf("create storage health-check file: %w", err)
+	}
+	name := probe.Name()
+	closeErr := probe.Close()
+	removeErr := os.Remove(name)
+	if err := errors.Join(closeErr, removeErr); err != nil {
+		return fmt.Errorf("clean up storage health-check file: %w", err)
+	}
+	return nil
+}
+
 func ValidateMovieFile(filePath string) error {
 	if !db.SupportedFile(filePath) {
 		return fmt.Errorf("unsupported file type: %s", filepath.Ext(filePath))
