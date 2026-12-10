@@ -131,6 +131,36 @@ func TestReadinessHandlerChecksDatabaseAndStorage(t *testing.T) {
 	}
 }
 
+func TestReadinessHandlerReportsUnavailableDatabase(t *testing.T) {
+	dir := t.TempDir()
+	store, err := initDBForTest(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatalf("init db: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close db: %v", err)
+	}
+
+	storageDir := filepath.Join(dir, "movies")
+	if err := os.Mkdir(storageDir, 0o755); err != nil {
+		t.Fatalf("create storage directory: %v", err)
+	}
+	recorder := httptest.NewRecorder()
+	handler := readinessHandler(store, storageDir)
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/readyz", nil))
+
+	if recorder.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected status %d when database is unavailable, got %d", http.StatusServiceUnavailable, recorder.Code)
+	}
+	var response healthStatus
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatalf("decode readiness response: %v", err)
+	}
+	if response.Status != "unavailable" || response.Checks["database"] != "unavailable" || response.Checks["storage"] != "ok" {
+		t.Fatalf("unexpected unavailable readiness response: %+v", response)
+	}
+}
+
 func initDBForTest(dir string) (*db.DB, error) {
 	return db.New(dir)
 }
