@@ -1,0 +1,21 @@
+services:
+  familyflix:
+    build: .
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      FAMILYFLIX_ADMIN_USERNAME: ${FAMILYFLIX_ADMIN_USERNAME:-}
+      FAMILYFLIX_ADMIN_PASSWORD: ${FAMILYFLIX_ADMIN_PASSWORD:-}
+    volumes:
+      - familyflix-data:/app/backend/data
+      - ./movies:/app/backend/data/movies
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:3000/readyz || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  familyflix-data:
