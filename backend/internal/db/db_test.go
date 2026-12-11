@@ -172,6 +172,32 @@ func TestSignupUsersRemainPendingUntilApproved(t *testing.T) {
 	}
 }
 
+func TestNewWithAdminGeneratesPasswordOnlyForFirstRun(t *testing.T) {
+	dataDir := filepath.Join(t.TempDir(), "data")
+	store, password, err := NewWithAdmin(dataDir, "", "")
+	if err != nil {
+		t.Fatalf("initialize database: %v", err)
+	}
+	if len(password) < 32 {
+		t.Fatalf("generated admin password length = %d, want at least 32", len(password))
+	}
+	if err := store.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	store, password, err = NewWithAdmin(dataDir, "", "")
+	if err != nil {
+		t.Fatalf("reopen database: %v", err)
+	}
+	defer store.Close()
+	if password != "" {
+		t.Fatal("expected no password to be generated when an admin already exists")
+	}
+	if _, err := store.GetUserByUsername("admin"); err != nil {
+		t.Fatalf("generated admin user is missing: %v", err)
+	}
+}
+
 func TestExistingUsersAreApprovedDuringSchemaMigration(t *testing.T) {
 	dataDir := filepath.Join(t.TempDir(), "data")
 	if err := os.MkdirAll(dataDir, 0o755); err != nil {

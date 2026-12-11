@@ -85,6 +85,43 @@ func TestLivenessHandler(t *testing.T) {
 	}
 }
 
+func TestFrontendHandlerServesAssetsAndFallsBackToAppRoutes(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "assets"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte("app shell"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "assets", "app.js"), []byte("asset"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	handler := frontendHandler(dir)
+
+	tests := []struct {
+		path       string
+		statusCode int
+		body       string
+	}{
+		{path: "/", statusCode: http.StatusOK, body: "app shell"},
+		{path: "/watch/1", statusCode: http.StatusOK, body: "app shell"},
+		{path: "/assets/app.js", statusCode: http.StatusOK, body: "asset"},
+		{path: "/assets/missing.js", statusCode: http.StatusNotFound},
+	}
+	for _, test := range tests {
+		t.Run(test.path, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, test.path, nil))
+			if recorder.Code != test.statusCode {
+				t.Fatalf("status = %d, want %d", recorder.Code, test.statusCode)
+			}
+			if test.body != "" && recorder.Body.String() != test.body {
+				t.Fatalf("body = %q, want %q", recorder.Body.String(), test.body)
+			}
+		})
+	}
+}
+
 func TestReadinessHandlerChecksDatabaseAndStorage(t *testing.T) {
 	dir := t.TempDir()
 	store, err := initDBForTest(filepath.Join(dir, "data"))
