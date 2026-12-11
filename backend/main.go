@@ -1,20 +1,25 @@
 package main
 
 import (
+	"context"
 	"crypto/rand"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
+	urlpath "path"
 	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"familyflix/internal/auth"
@@ -29,10 +34,10 @@ import (
 
 func main() {
 	cfg := config.Load()
-	if err := os.MkdirAll(cfg.DataDir, 0o755); err != nil {
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 		log.Fatalf("could not create data dir: %v", err)
 	}
-	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "movies"), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Join(cfg.DataDir, "movies"), 0o700); err != nil {
 		log.Fatalf("could not create movies dir: %v", err)
 	}
 
@@ -42,19 +47,27 @@ func main() {
 	}
 
 	var database *db.DB
+	var initialAdminPassword string
 	if cfg.DBHost != "" {
-		database, err = db.NewWithMySQL(cfg.DataDir, db.MySQLConfig{
+		database, initialAdminPassword, err = db.NewWithMySQL(cfg.DataDir, db.MySQLConfig{
 			Host: cfg.DBHost, Port: cfg.DBPort, User: cfg.DBUser,
 			Password: cfg.DBPassword, Name: cfg.DBName,
 			AdminUsername: cfg.AdminUsername, AdminPassword: cfg.AdminPassword,
 		})
 	} else {
-		database, err = db.New(cfg.DataDir)
+		database, initialAdminPassword, err = db.NewWithAdmin(cfg.DataDir, cfg.AdminUsername, cfg.AdminPassword)
 	}
 	if err != nil {
 		log.Fatalf("could not initialize database: %v", err)
 	}
 	defer database.Close()
+	if initialAdminPassword != "" {
+		username := cfg.AdminUsername
+		if username == "" {
+			username = "admin"
+		}
+		log.Printf("Generated initial admin credentials (change the password after signing in): username=%s password=%s", username, initialAdminPassword)
+	}
 
 	moviesDir := filepath.Join(cfg.DataDir, "movies")
 	importedMovies, err := database.ScanFolder(moviesDir)
@@ -68,7 +81,6 @@ func main() {
 	r := chi.NewRouter()
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
-	r.Use(allowLocalNetwork)
 	devices := newDeviceTracker()
 	r.Use(devices.middleware)
 
@@ -478,30 +490,62 @@ func main() {
 		_ = json.NewEncoder(w).Encode(folders)
 	})
 
-	r.Get("/", func(w http.ResponseWriter, r *http.Request) {
-		indexPath := filepath.Join(cfg.FrontendDir, "index.html")
-		if _, err := os.Stat(indexPath); err == nil {
-			http.ServeFile(w, r, indexPath)
-			return
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte("<html><body><h1>FamilyFlix</h1><p>Frontend not built yet. Run npm install and npm run build in frontend.</p></body></html>"))
-	})
-
+	webApp := frontendHandler(cfg.FrontendDir)
+	r.Get("/", webApp.ServeHTTP)
 	r.NotFound(func(w http.ResponseWriter, r *http.Request) {
-		indexPath := filepath.Join(cfg.FrontendDir, "index.html")
-		if _, err := os.Stat(indexPath); err == nil {
-			http.ServeFile(w, r, indexPath)
+		if strings.HasPrefix(r.URL.Path, "/api/") || r.URL.Path == "/api" {
+			http.NotFound(w, r)
 			return
 		}
-		http.NotFound(w, r)
+		webApp.ServeHTTP(w, r)
 	})
 
 	addr := net.JoinHostPort(cfg.Host, strconv.Itoa(cfg.Port))
 	log.Printf("FamilyFlix listening on %s", addr)
-	if err := http.ListenAndServe(addr, r); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		log.Fatal(err)
+	server := &http.Server{
+		Addr:              addr,
+		Handler:           r,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       60 * time.Second,
 	}
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(stop)
+	go func() {
+		<-stop
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := server.Shutdown(ctx); err != nil {
+			log.Printf("graceful shutdown failed: %v", err)
+		}
+	}()
+	if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Fatalf("server failed: %v", err)
+	}
+}
+
+func frontendHandler(frontendDir string) http.Handler {
+	frontendFS := os.DirFS(frontendDir)
+	fileServer := http.FileServer(http.FS(frontendFS))
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, err := fs.Stat(frontendFS, "index.html"); err != nil {
+			http.Error(w, "Frontend assets are not available", http.StatusNotFound)
+			return
+		}
+
+		relativePath := strings.TrimPrefix(urlpath.Clean("/"+r.URL.Path), "/")
+		if relativePath != "" && fs.ValidPath(relativePath) {
+			if info, err := fs.Stat(frontendFS, relativePath); err == nil && !info.IsDir() {
+				fileServer.ServeHTTP(w, r)
+				return
+			}
+			if urlpath.Ext(relativePath) != "" {
+				http.NotFound(w, r)
+				return
+			}
+		}
+		http.ServeFile(w, r, filepath.Join(frontendDir, "index.html"))
+	})
 }
 
 const activeDeviceWindow = 2 * time.Minute
@@ -615,19 +659,6 @@ func requestClientIP(r *http.Request) string {
 		}
 	}
 	return ip.String()
-}
-
-func allowLocalNetwork(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Access-Control-Allow-Origin", "*")
-		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
-		w.Header().Set("Access-Control-Allow-Headers", "Content-Type, Authorization")
-		if r.Method == http.MethodOptions {
-			w.WriteHeader(http.StatusNoContent)
-			return
-		}
-		next.ServeHTTP(w, r)
-	})
 }
 
 func detectNetworkInfo(port int) models.NetworkInfo {

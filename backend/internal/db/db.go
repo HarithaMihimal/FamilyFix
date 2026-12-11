@@ -1,7 +1,9 @@
 package db
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/base64"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -22,15 +24,21 @@ type DB struct {
 }
 
 func New(dataDir string) (*DB, error) {
+	store, _, err := NewWithAdmin(dataDir, "admin", "admin123")
+	return store, err
+}
+
+func NewWithAdmin(dataDir, adminUsername, adminPassword string) (*DB, string, error) {
 	store, err := open(dataDir, "sqlite", filepath.Join(dataDir, "familyflix.db"))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	if err := store.SeedAdmin(); err != nil {
+	initialPassword, err := store.seedAdmin(adminUsername, adminPassword)
+	if err != nil {
 		_ = store.Close()
-		return nil, err
+		return nil, "", err
 	}
-	return store, nil
+	return store, initialPassword, nil
 }
 
 type MySQLConfig struct {
@@ -43,9 +51,9 @@ type MySQLConfig struct {
 	AdminPassword string
 }
 
-func NewWithMySQL(dataDir string, cfg MySQLConfig) (*DB, error) {
+func NewWithMySQL(dataDir string, cfg MySQLConfig) (*DB, string, error) {
 	if cfg.Host == "" || cfg.User == "" || cfg.Name == "" {
-		return nil, fmt.Errorf("DB_HOST, DB_USER, and DB_NAME are required when using MySQL")
+		return nil, "", fmt.Errorf("DB_HOST, DB_USER, and DB_NAME are required when using MySQL")
 	}
 	if cfg.Port == 0 {
 		cfg.Port = 3306
@@ -62,21 +70,14 @@ func NewWithMySQL(dataDir string, cfg MySQLConfig) (*DB, error) {
 	dsn := mysqlConfig.FormatDSN()
 	store, err := open(dataDir, "mysql", dsn)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	adminUsername := cfg.AdminUsername
-	if adminUsername == "" {
-		adminUsername = "admin"
-	}
-	adminPassword := cfg.AdminPassword
-	if adminPassword == "" {
-		adminPassword = "admin123"
-	}
-	if err := store.SeedAdminWithCredentials(adminUsername, adminPassword); err != nil {
+	initialPassword, err := store.seedAdmin(cfg.AdminUsername, cfg.AdminPassword)
+	if err != nil {
 		_ = store.Close()
-		return nil, err
+		return nil, "", err
 	}
-	return store, nil
+	return store, initialPassword, nil
 }
 
 func open(dataDir, driver, source string) (*DB, error) {
@@ -249,19 +250,42 @@ func (d *DB) SeedAdmin() error {
 }
 
 func (d *DB) SeedAdminWithCredentials(username, password string) error {
+	if username == "" {
+		username = "admin"
+	}
+	if password == "" {
+		password = "admin123"
+	}
+	_, err := d.seedAdmin(username, password)
+	return err
+}
+
+func (d *DB) seedAdmin(username, password string) (string, error) {
 	var count int
 	if err := d.QueryRow("SELECT COUNT(*) FROM users").Scan(&count); err != nil {
-		return err
+		return "", err
 	}
 	if count > 0 {
-		return nil
+		return "", nil
+	}
+	if username == "" {
+		username = "admin"
+	}
+	generatedPassword := false
+	if password == "" {
+		var err error
+		password, err = generateAdminPassword()
+		if err != nil {
+			return "", err
+		}
+		generatedPassword = true
 	}
 	if username == "" || len(password) < 8 || len(password) > 72 {
-		return fmt.Errorf("admin username is required and admin password must be between 8 and 72 bytes")
+		return "", fmt.Errorf("admin username is required and admin password must be between 8 and 72 bytes")
 	}
 	passwordHash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
 	if err != nil {
-		return err
+		return "", err
 	}
 	_, err = d.Exec(
 		"INSERT INTO users (username, password_hash, role) VALUES (?, ?, ?)",
@@ -269,7 +293,21 @@ func (d *DB) SeedAdminWithCredentials(username, password string) error {
 		string(passwordHash),
 		"admin",
 	)
-	return err
+	if err != nil {
+		return "", err
+	}
+	if generatedPassword {
+		return password, nil
+	}
+	return "", nil
+}
+
+func generateAdminPassword() (string, error) {
+	randomBytes := make([]byte, 24)
+	if _, err := rand.Read(randomBytes); err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(randomBytes), nil
 }
 
 func (d *DB) GetUserByUsername(username string) (*models.User, error) {
