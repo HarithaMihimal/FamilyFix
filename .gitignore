@@ -1,6 +1,8 @@
 frontend/node_modules
 frontend/dist
 backend/data
+backend/familyflix
+backend/familyflix.exe
 *.db
 .DS_Store
 .env
