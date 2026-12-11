@@ -16,13 +16,19 @@ if errorlevel 1 (
 )
 
 if not exist "%ROOT%frontend\node_modules" (
-    echo Frontend dependencies are missing. Run "npm install" in the frontend folder first.
-    exit /b 1
+    echo Installing frontend dependencies...
+    pushd "%ROOT%frontend"
+    call npm ci
+    if errorlevel 1 (
+        popd
+        exit /b 1
+    )
+    popd
 )
 
 start "FamilyFix Backend" /D "%ROOT%backend" cmd /k "go run ."
 start "FamilyFix Frontend" /D "%ROOT%frontend" cmd /k "npm run dev"
 
 echo FamilyFix is starting.
-echo Frontend: http://192.168.8.173:5173
+echo Frontend: http://localhost:5173
 echo Backend:  http://localhost:3000
